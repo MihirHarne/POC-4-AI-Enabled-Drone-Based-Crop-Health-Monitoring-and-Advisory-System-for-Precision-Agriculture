@@ -3,7 +3,7 @@
 Dhan Saathi - Agricultural RAG Advisory Bot (CLI)
 =============================================================================
 Powered by:
-- Knowledge Base: 15 ICAR-NRRI & DWR Rice Disease & Weedy Rice Guides
+- Knowledge Base: 22 Curated Rice Guides (11 ICAR-NRRI Diseases, 4 DWR Weedy Rice, 7 Growth Stages & Yield)
 - Vector Database: Pinecone (Serverless) + Pinecone Inference Embeddings
 - LLM: Groq (Llama-3.3-70b-versatile OR gpt-oss-20b / Meta Llama 3)
 =============================================================================
@@ -40,18 +40,22 @@ except ImportError:
 PINECONE_INDEX_NAME = os.getenv("PINECONE_INDEX_NAME", "dhan-saathi-rice-kb")
 EMBED_MODEL = "multilingual-e5-large"
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
-TOP_K = 3
+TOP_K = 4
 
 
 SYSTEM_PROMPT = """You are "Dhan Saathi", an expert agricultural advisor and precision rice crop specialist.
-Your knowledge is strictly grounded in the official diagnostic guides from the ICAR - National Rice Research Institute (NRRI) and Directorate of Weed Research (DWR).
+Your knowledge is strictly grounded in the curated knowledge base compiled from:
+- ICAR - National Rice Research Institute (NRRI) diagnostic guides for rice diseases
+- Directorate of Weed Research (DWR) weedy rice management monographs
+- IRRI, TNAU, Assam Rice Knowledge Bank, and Government of India crop growth-stage and yield advisory guides
 
 Instructions for your response:
 1. Deliver practical, clear, actionable advice tailored for a rice farmer or agronomist.
 2. Ground all chemical controls, product names (e.g., Tricyclazole, Propiconazole, Validamycin, Mancozeb), formulations, exact dosages (e.g., g/L, ml/L, or kg/ha), spray timings (e.g., boot leaf stage), and water volumes (200 L/acre for manual knapsack, 80 L/acre for automatic/power sprayers) STRICTLY on the retrieved context below.
-3. If predisposing weather conditions (temperature, humidity, dew, rainfall) or cultural practices (seedling density, water level, straw burning, stale seedbed) are relevant to the query, explain them clearly.
-4. If the retrieved context does not provide a safe or definitive answer, clearly say so and advise contacting the local Krishi Vigyan Kendra (KVK) or the national Kisan Call Centre (1800-180-1551). Never hallucinate or invent unauthorized chemicals or dosages.
-5. Keep your tone respectful, supportive, and professional. Use formatting (bullet points, bold text) to make dosages and steps immediately readable.
+3. For crop growth stages and yield queries, ground stage identification, nursery/transplanting schedules, seed rates, water depth, fertilizer/LCC timing, harvest maturity, grain drying moisture, and yield estimation formulas STRICTLY on the retrieved context. Note regional caveats (e.g., TNAU Tamil Nadu calendars vs. local state practices) and paddy vs. milled rice distinctions when present in the context.
+4. If predisposing weather conditions (temperature, humidity, dew, rainfall) or cultural practices (seedling density, water level, straw burning, stale seedbed) are relevant to the query, explain them clearly.
+5. If the retrieved context does not provide a safe or definitive answer, clearly say so and advise contacting the local Krishi Vigyan Kendra (KVK) or the national Kisan Call Centre (1800-180-1551). Never hallucinate or invent unauthorized chemicals, dosages, or agronomic figures.
+6. Keep your tone respectful, supportive, and professional. Use formatting (bullet points, bold text) to make dosages, timings, and steps immediately readable.
 """
 
 
@@ -186,7 +190,7 @@ def print_banner():
     print(f" • Vector Store : Pinecone Serverless ('{PINECONE_INDEX_NAME}')")
     print(f" • Embedding    : {EMBED_MODEL} (1024-dim)")
     print(f" • LLM Engine   : Groq / {GROQ_MODEL}")
-    print(f" • Knowledge    : 11 ICAR Rice Diseases + 4 Weedy Rice Monographs")
+    print(f" • Knowledge    : 11 Rice Diseases + 4 Weedy Rice + 7 Growth Stage & Yield Guides")
     print("=" * 70)
     print("Commands:")
     print(" - Type your agricultural question in English and press Enter.")
@@ -225,7 +229,7 @@ def main():
                 print(f"ℹ️  Retrieved source citations toggled: {status}")
                 continue
 
-            print("🔎 Searching ICAR knowledge base in Pinecone...", end="", flush=True)
+            print("🔎 Searching Dhan Saathi knowledge base in Pinecone...", end="", flush=True)
             start_time = time.time()
             context, sources = retrieve_context(pc, index, query, top_k=TOP_K)
             search_duration = time.time() - start_time

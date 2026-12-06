@@ -3,11 +3,11 @@
 Dhan Saathi Knowledge Base - Pinecone Vector DB Ingestion Script
 =============================================================================
 This script:
-1. Reads all 15 curated markdown files (11 diseases + 4 weedy rice guides).
+1. Reads all 22 curated markdown files (11 diseases + 4 weedy rice + 7 growth stages & yield guides).
 2. Performs section-aware markdown chunking (keeping predisposing factors,
    dosages, and safety instructions intact).
 3. Connects to Pinecone (via PINECONE_API_KEY).
-4. Creates a Pinecone Serverless Index (default: 'dhan-saathi-vector-db').
+4. Creates a Pinecone Serverless Index (default: 'dhan-saathi-rice-kb').
 5. Embeds chunks using Pinecone Integrated Inference (multilingual-e5-large)
    or local sentence-transformers, and upserts all vectors with rich metadata.
 6. Runs a verification query to validate semantic search.

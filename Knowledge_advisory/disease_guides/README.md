@@ -38,3 +38,40 @@ Each markdown file links the observed field symptoms, pre-disposing environmenta
 ### Spray Calibration & Safety (Page 20)
 * **Water Dilution**: 200 L water/acre for manual knapsack sprayers; 80 L water/acre for power/tractor-mounted sprayers.
 * **Safety & PPE**: Wear gloves, masks, and eye protection. Wash thoroughly after spraying and keep agrochemicals out of reach of children.
+
+---
+
+# Crop Growth Stages & Yield Guide
+
+This directory also contains advisory profiles for paddy rice growth stages and yield, compiled from IRRI, TNAU, Assam Rice Knowledge Bank, Government of India and published research sources. They are summaries, not reproductions of those documents. The source links are listed at the end of guides 12–17.
+
+Page references in the disease sections above refer to the NRRI *Diagnostic Guide for Rice Diseases* and do not apply to this section.
+
+## Crop Growth & Yield Reference Index
+
+| No. | Topic | Growth Stage (IRRI Code) | Key Field Signs / Scope | Main Management Focus | Document Link |
+| :---: | :--- | :--- | :--- | :--- | :---: |
+| 12 | **Growth Stages Overview** | All (0–9) | Four-stage grouping, crop calendar, stage identification | Water requirement by period | [Read Guide](./12_rice_growth_stages_overview.md) |
+| 13 | **Seedling Stage** | Germination, Seedling (0–1) | Up to 5 leaves, no tillers | Nursery, seed rate, transplanting, direct seeding, zinc | [Read Guide](./13_seedling_stage.md) |
+| 14 | **Vegetative Stage** | Tillering, Stem elongation (2–3) | Tillers increasing, no panicle | Water, nitrogen (leaf colour chart), deficiencies, weeds, pests | [Read Guide](./14_vegetative_stage.md) |
+| 15 | **Flowering Stage** | Panicle initiation to Flowering (4–6) | Booting, heading, anthers visible | Avoid water stress, heat and cold risk, pests, diseases | [Read Guide](./15_flowering_stage.md) |
+| 16 | **Ripening & Maturity Stage** | Milk, Dough, Mature grain (7–9) | Grains filling, then straw coloured | Drainage, harvest timing, lodging, drying, storage | [Read Guide](./16_ripening_maturity_stage.md) |
+| 17 | **Rice Yield** | All | Yield components, estimation, crop cutting, India statistics | Causes of low yield | [Read Guide](./17_rice_yield.md) |
+| — | **Farmer Queries** | All | Questions and answers on stages and yield | Quick advisory responses | [Read Guide](./rice_growth_and_yield_farmer_queries.md) |
+
+## Disease Watch by Growth Stage
+
+An indicative cross-reference to the disease guides above. A disease can appear outside the stage shown.
+
+| Growth Stage | Diseases to Watch (Guide No.) |
+| :--- | :--- |
+| **Seedling** | Rice Blast (1), Brown Spot (2), Bakanae / Foot Rot (6), Seedling Blight (7) |
+| **Vegetative** | Rice Blast (1), Brown Spot (2), Sheath Blight (3), Bacterial Leaf Blight (8), Bacterial Leaf Streak (9), Rice Tungro (11) |
+| **Flowering** | Neck Blast (1), Sheath Blight (3), Sheath Rot (4), False Smut (5), Bacterial Leaf Blight (8), Bacterial Sheath Rot (10) |
+| **Ripening & Maturity** | Neck Blast (1), False Smut (5) |
+
+## Notes on Using the Growth & Yield Guides
+
+* **Regional fit**: Much of the water, nutrient and spacing guidance comes from Tamil Nadu (TNAU). Check it against your state recommendation.
+* **Yield basis**: Indian national yield figures are for milled rice, while field estimates are usually paddy at 14% moisture.
+* **Review**: Have an agronomist check the guides before they are used to advise farmers.

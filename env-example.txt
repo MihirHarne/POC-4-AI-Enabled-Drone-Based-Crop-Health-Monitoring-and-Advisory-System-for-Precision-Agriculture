@@ -1,7 +1,7 @@
 # Pinecone Vector DB Configuration
 PINECONE_API_KEY=pinecone-api-key
-PINECONE_INDEX_NAME=dhan-saathi-vector-db
+PINECONE_INDEX_NAME=dhan-saathi-rice-kb
 
 # Groq LLM API Configuration (for RAG inference)
-GROQ_API_KEY=gro-api-key
-GROQ_MODEL=check groq models
+GROQ_API_KEY=groq-api-key
+GROQ_MODEL=openai/gpt-oss-20b
