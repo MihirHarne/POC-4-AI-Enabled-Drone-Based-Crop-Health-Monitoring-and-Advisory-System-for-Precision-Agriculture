@@ -5,70 +5,40 @@ Dhan Saathi - Agricultural RAG Advisory Bot (CLI)
 Powered by:
 - Knowledge Base: 22 Curated Rice Guides (11 ICAR-NRRI Diseases, 4 DWR Weedy Rice, 7 Growth Stages & Yield)
 - Vector Database: Pinecone (Serverless) + Pinecone Inference Embeddings
-- LLM: Groq (Llama-3.3-70b-versatile OR gpt-oss-20b / Meta Llama 3)
+- LLM: Groq (openai/gpt-oss-20b / Llama-3.3-70b-versatile)
 =============================================================================
 """
 
+import argparse
 import os
 import sys
 import time
 
-# Load environment variables from .env
-try:
-    from dotenv import load_dotenv
-    load_dotenv()
-except ImportError:
-    pass
-
-# Pinecone & Groq SDKs
-try:
-    from pinecone import Pinecone
-except ImportError:
-    print("❌ Error: 'pinecone' package is not installed.")
-    print("Please run: pip install pinecone")
-    sys.exit(1)
-
-try:
-    from groq import Groq
-except ImportError:
-    print("❌ Error: 'groq' package is not installed.")
-    print("Please run: pip install groq")
-    sys.exit(1)
-
-
-# Configuration Defaults
-PINECONE_INDEX_NAME = os.getenv("PINECONE_INDEX_NAME", "dhan-saathi-rice-kb")
-EMBED_MODEL = "multilingual-e5-large"
-GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
-TOP_K = 4
-
-
-SYSTEM_PROMPT = """You are "Dhan Saathi", an expert agricultural advisor and precision rice crop specialist.
-Your knowledge is strictly grounded in the curated knowledge base compiled from:
-- ICAR - National Rice Research Institute (NRRI) diagnostic guides for rice diseases
-- Directorate of Weed Research (DWR) weedy rice management monographs
-- IRRI, TNAU, Assam Rice Knowledge Bank, and Government of India crop growth-stage and yield advisory guides
-
-Instructions for your response:
-1. Deliver practical, clear, actionable advice tailored for a rice farmer or agronomist.
-2. Ground all chemical controls, product names (e.g., Tricyclazole, Propiconazole, Validamycin, Mancozeb), formulations, exact dosages (e.g., g/L, ml/L, or kg/ha), spray timings (e.g., boot leaf stage), and water volumes (200 L/acre for manual knapsack, 80 L/acre for automatic/power sprayers) STRICTLY on the retrieved context below.
-3. For crop growth stages and yield queries, ground stage identification, nursery/transplanting schedules, seed rates, water depth, fertilizer/LCC timing, harvest maturity, grain drying moisture, and yield estimation formulas STRICTLY on the retrieved context. Note regional caveats (e.g., TNAU Tamil Nadu calendars vs. local state practices) and paddy vs. milled rice distinctions when present in the context.
-4. If predisposing weather conditions (temperature, humidity, dew, rainfall) or cultural practices (seedling density, water level, straw burning, stale seedbed) are relevant to the query, explain them clearly.
-5. If the retrieved context does not provide a safe or definitive answer, clearly say so and advise contacting the local Krishi Vigyan Kendra (KVK) or the national Kisan Call Centre (1800-180-1551). Never hallucinate or invent unauthorized chemicals, dosages, or agronomic figures.
-6. Keep your tone respectful, supportive, and professional. Use formatting (bullet points, bold text) to make dosages, timings, and steps immediately readable.
-"""
+from prog_utils.rag_bot import (
+    DEFAULT_GROQ_MODEL,
+    DEFAULT_INDEX_NAME,
+    DEFAULT_TOP_K,
+    EMBED_MODEL,
+    SUPPORTED_LANGUAGES,
+    RagConfigurationError,
+    build_retrieval_query,
+    detect_index_config,
+    initialize_rag_clients,
+    resolve_api_keys,
+    retrieve_context,
+    stream_rag_answer,
+)
 
 
 def get_api_keys():
-    """Retrieves API keys from environment or user prompt."""
-    pinecone_key = os.getenv("PINECONE_API_KEY")
+    """Retrieves API keys from environment or interactive prompt."""
+    pinecone_key, groq_key = resolve_api_keys()
     if not pinecone_key:
         pinecone_key = input("Enter your PINECONE_API_KEY: ").strip()
         if not pinecone_key:
             print("❌ Pinecone API Key is required.")
             sys.exit(1)
 
-    groq_key = os.getenv("GROQ_API_KEY")
     if not groq_key:
         groq_key = input("Enter your GROQ_API_KEY: ").strip()
         if not groq_key:
@@ -78,176 +48,187 @@ def get_api_keys():
     return pinecone_key, groq_key
 
 
-def initialize_clients(pinecone_key: str, groq_key: str):
-    """Initializes Pinecone Index and Groq Client."""
-    print("⏳ Connecting to Pinecone vector database...")
-    pc = Pinecone(api_key=pinecone_key)
-    
-    existing_indexes = [idx["name"] for idx in pc.list_indexes()]
-    if PINECONE_INDEX_NAME not in existing_indexes:
-        print(f"❌ Error: Index '{PINECONE_INDEX_NAME}' was not found in your Pinecone project.")
-        print(f"Available indexes: {existing_indexes}")
-        print("Please run 'python ingest_to_pinecone.py' first to build and populate your vector DB.")
-        sys.exit(1)
+def print_banner(index_name: str, model: str, language: str, vector_count: int, index_config=None):
+    """Prints the CLI start banner."""
+    lang_label = SUPPORTED_LANGUAGES.get(language, "English")
+    embed_label = (index_config or {}).get("embed_model", EMBED_MODEL)
+    api_mode = "Documents API" if (index_config or {}).get("is_document_index") else "Vectors API"
+    print("\n" + "=" * 72)
+    print("   🌾  DHAN SAATHI - PRECISION RICE ADVISORY RAG BOT (CLI)  🌾")
+    print("=" * 72)
+    print(f" • Vector Store : Pinecone Serverless ('{index_name}', {vector_count} records, {api_mode})")
+    print(f" • Embedding    : {embed_label} (1024-dim)")
+    print(f" • LLM Engine   : Groq / {model}")
+    print(f" • Language     : {lang_label} ({language})")
+    print(" • Knowledge    : 11 Rice Diseases + 4 Weedy Rice + 7 Growth Stage & Yield Guides")
+    print("=" * 72)
+    print("Commands:")
+    print(" - Type your agricultural question and press Enter.")
+    print(" - 'sources'       : Toggle retrieved source citations.")
+    print(" - 'lang en|hi|mr' : Switch response language (English, Hindi, Marathi).")
+    print(" - 'reset'         : Clear conversation memory.")
+    print(" - 'clear'         : Clear the terminal screen.")
+    print(" - 'help'          : Show commands.")
+    print(" - 'exit' / 'quit' : Close the session.")
+    print("=" * 72 + "\n")
 
-    index = pc.Index(PINECONE_INDEX_NAME)
-    print(f"✓ Connected to Pinecone index: '{PINECONE_INDEX_NAME}'")
 
-    print(f"⏳ Initializing Groq client (Model: {GROQ_MODEL})...")
-    groq_client = Groq(api_key=groq_key)
-    print("✓ Groq client initialized.")
-
-    return pc, index, groq_client
-
-
-def retrieve_context(pc: Pinecone, index, query: str, top_k: int = TOP_K):
-    """Embeds user query and searches Pinecone for the most relevant chunks."""
-    # Generate query embedding using Pinecone Inference
-    embed_response = pc.inference.embed(
-        model=EMBED_MODEL,
-        inputs=[query],
-        parameters={"input_type": "query"}
-    )
-    query_vector = embed_response[0]["values"]
-
-    # Search top-k matches
-    search_results = index.query(
-        vector=query_vector,
+def run_query(
+    pc,
+    index,
+    groq_client,
+    query: str,
+    chat_history: list,
+    top_k: int,
+    model: str,
+    language: str,
+    show_sources: bool,
+    index_config=None,
+):
+    """Retrieve context, stream grounded response, and append turn to history."""
+    print("🔎 Searching Dhan Saathi knowledge base in Pinecone...", end="", flush=True)
+    start_time = time.time()
+    retrieval_query = build_retrieval_query(query, chat_history=chat_history)
+    context, sources = retrieve_context(
+        pc,
+        index,
+        retrieval_query,
         top_k=top_k,
-        include_metadata=True
+        index_config=index_config,
     )
+    search_duration = time.time() - start_time
+    print(f" (Found {len(sources)} context blocks in {search_duration:.2f}s)")
 
-    matches = search_results.get("matches", [])
-    if not matches:
-        return "", []
-
-    context_blocks = []
-    sources = []
-
-    for i, match in enumerate(matches, 1):
-        score = match.get("score", 0.0)
-        meta = match.get("metadata", {})
-        title = meta.get("title", "Unknown")
-        section = meta.get("section", "General")
-        source = meta.get("source", "")
-        text = meta.get("text", "")
-
-        context_blocks.append(
-            f"--- Context Block [{i}] (Relevance Score: {score:.3f}) ---\n"
-            f"{text}\n"
-        )
-        sources.append({
-            "title": title,
-            "section": section,
-            "source": source,
-            "score": score
-        })
-
-    full_context = "\n".join(context_blocks)
-    return full_context, sources
-
-
-def ask_rag_bot(groq_client: Groq, query: str, context: str):
-    """Sends retrieved context and query to Groq LLM with streaming output."""
-    user_message = f"""Retrieved Knowledge Context:
-==================================================
-{context}
-==================================================
-
-Farmer's Question: {query}
-
-Please provide your grounded advisory response:"""
-
-    messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": user_message}
-    ]
-
-    response_stream = groq_client.chat.completions.create(
-        model=GROQ_MODEL,
-        messages=messages,
-        temperature=0.2,      # Low temperature for strict factual adherence
-        max_tokens=1024,
-        stream=True
-    )
+    if not context:
+        print("\n⚠️ No relevant advisory content found in the knowledge base.")
+        print("Please try rephrasing your question or consult your local KVK officer (1800-180-1551).")
+        return
 
     print("\n🌾 Dhan Saathi:")
-    print("----------------------------------------------------------------------")
+    print("-" * 72)
     collected_text = []
-    for chunk in response_stream:
-        content = chunk.choices[0].delta.content or ""
-        print(content, end="", flush=True)
-        collected_text.append(content)
-    print("\n----------------------------------------------------------------------")
-    return "".join(collected_text)
+    for token in stream_rag_answer(
+        groq_client=groq_client,
+        query=query,
+        context=context,
+        model=model,
+        chat_history=chat_history,
+        language=language,
+    ):
+        print(token, end="", flush=True)
+        collected_text.append(token)
+    print("\n" + "-" * 72)
 
+    answer = "".join(collected_text).strip()
+    if answer:
+        chat_history.append({"role": "user", "content": query})
+        chat_history.append({"role": "assistant", "content": answer})
 
-def print_banner():
-    """Prints the CLI start banner."""
-    print("\n" + "=" * 70)
-    print("   🌾  DHAN SAATHI - PRECISION RICE ADVISORY RAG BOT (CLI)  🌾")
-    print("=" * 70)
-    print(f" • Vector Store : Pinecone Serverless ('{PINECONE_INDEX_NAME}')")
-    print(f" • Embedding    : {EMBED_MODEL} (1024-dim)")
-    print(f" • LLM Engine   : Groq / {GROQ_MODEL}")
-    print(f" • Knowledge    : 11 Rice Diseases + 4 Weedy Rice + 7 Growth Stage & Yield Guides")
-    print("=" * 70)
-    print("Commands:")
-    print(" - Type your agricultural question in English and press Enter.")
-    print(" - Type 'sources' to toggle viewing retrieved context blocks.")
-    print(" - Type 'clear' to clear the terminal screen.")
-    print(" - Type 'exit' or 'quit' to close the session.")
-    print("=" * 70 + "\n")
+    if show_sources and sources:
+        print("📚 Sources Consulted:")
+        for s in sources:
+            print(f"   • {s['title']} [{s['section']}] (Score: {s['score']:.3f}) -> {s['source']}")
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Dhan Saathi Agricultural RAG Advisory CLI")
+    parser.add_argument("-q", "--query", help="Run a single question non-interactively and exit.")
+    parser.add_argument("--top-k", type=int, default=DEFAULT_TOP_K, help="Number of Pinecone chunks to retrieve.")
+    parser.add_argument("--model", default=DEFAULT_GROQ_MODEL, help="Groq LLM model name.")
+    parser.add_argument("--lang", default="en", choices=list(SUPPORTED_LANGUAGES.keys()), help="Response language.")
+    parser.add_argument("--index-name", default=DEFAULT_INDEX_NAME, help="Pinecone index name.")
+    parser.add_argument("--no-sources", action="store_true", help="Hide source citations.")
+    args = parser.parse_args()
+
     pinecone_key, groq_key = get_api_keys()
-    pc, index, groq_client = initialize_clients(pinecone_key, groq_key)
-    
-    print_banner()
-    show_sources = True
+    print("⏳ Connecting to Pinecone & Groq...")
+    try:
+        pc, index, groq_client, vector_count = initialize_rag_clients(
+            pinecone_key=pinecone_key,
+            groq_key=groq_key,
+            index_name=args.index_name,
+        )
+        index_config = detect_index_config(pc, index_name=args.index_name)
+    except RagConfigurationError as exc:
+        print(f"❌ Configuration Error: {exc}")
+        sys.exit(1)
+
+    if vector_count == 0:
+        print(f"⚠️ Warning: Pinecone index '{args.index_name}' currently has 0 vectors.")
+        print("   Run 'python ingest_to_pinecone.py' to populate the knowledge base.")
+
+    chat_history = []
+    show_sources = not args.no_sources
+    language = args.lang
+
+    if args.query:
+        run_query(
+            pc=pc,
+            index=index,
+            groq_client=groq_client,
+            query=args.query,
+            chat_history=chat_history,
+            top_k=args.top_k,
+            model=args.model,
+            language=language,
+            show_sources=show_sources,
+            index_config=index_config,
+        )
+        return
+
+    print_banner(args.index_name, args.model, language, vector_count, index_config=index_config)
 
     while True:
         try:
             query = input("\n🧑‍🌾 Farmer > ").strip()
-            
             if not query:
                 continue
 
-            if query.lower() in ("exit", "quit", "q"):
+            lowered = query.lower()
+            if lowered in ("exit", "quit", "q"):
                 print("\n👋 Thank you for using Dhan Saathi. May your fields prosper!\n")
                 break
 
-            if query.lower() == "clear":
+            if lowered == "clear":
                 os.system("cls" if os.name == "nt" else "clear")
-                print_banner()
+                print_banner(args.index_name, args.model, language, vector_count, index_config=index_config)
                 continue
 
-            if query.lower() == "sources":
+            if lowered == "help":
+                print_banner(args.index_name, args.model, language, vector_count, index_config=index_config)
+                continue
+
+            if lowered == "reset":
+                chat_history.clear()
+                print("🧹 Conversation memory cleared.")
+                continue
+
+            if lowered == "sources":
                 show_sources = not show_sources
-                status = "ON" if show_sources else "OFF"
-                print(f"ℹ️  Retrieved source citations toggled: {status}")
+                print(f"ℹ️  Retrieved source citations toggled: {'ON' if show_sources else 'OFF'}")
                 continue
 
-            print("🔎 Searching Dhan Saathi knowledge base in Pinecone...", end="", flush=True)
-            start_time = time.time()
-            context, sources = retrieve_context(pc, index, query, top_k=TOP_K)
-            search_duration = time.time() - start_time
-            print(f" (Found {len(sources)} context blocks in {search_duration:.2f}s)")
-
-            if not context:
-                print("\n⚠️ No relevant advisory content found in the knowledge base.")
-                print("Please try rephrasing your question or consult your local KVK officer.")
+            if lowered.startswith("lang "):
+                requested = lowered.split(maxsplit=1)[1].strip()
+                if requested in SUPPORTED_LANGUAGES:
+                    language = requested
+                    print(f"🌐 Response language set to: {SUPPORTED_LANGUAGES[language]} ({language})")
+                else:
+                    print(f"⚠️ Unsupported language '{requested}'. Choose from: {', '.join(SUPPORTED_LANGUAGES)}")
                 continue
 
-            # Stream LLM response
-            ask_rag_bot(groq_client, query, context)
-
-            # Display source citations
-            if show_sources and sources:
-                print("📚 Sources Consulted:")
-                for s in sources:
-                    print(f"   • {s['title']} [{s['section']}] (Score: {s['score']:.3f}) -> {s['source']}")
+            run_query(
+                pc=pc,
+                index=index,
+                groq_client=groq_client,
+                query=query,
+                chat_history=chat_history,
+                top_k=args.top_k,
+                model=args.model,
+                language=language,
+                show_sources=show_sources,
+                index_config=index_config,
+            )
 
         except KeyboardInterrupt:
             print("\n\n👋 Session interrupted. Goodbye!")

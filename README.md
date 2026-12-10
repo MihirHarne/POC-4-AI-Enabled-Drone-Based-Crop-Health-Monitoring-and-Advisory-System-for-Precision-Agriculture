@@ -4,12 +4,20 @@ This proof of concept analyzes drone field imagery to provide crop growth-stage 
 
 ## Current application (`TEAM1`)
 
-The Streamlit application in [`app.py`](./app.py) provides four workflow pages:
+The Streamlit application in [`app.py`](./app.py) provides five workflow pages:
 
 1. **Upload** — upload an RGB image and optionally attach NIR and red-band images. Optional multispectral analysis is not currently implemented.
 2. **Growth stage** — classify twelve 320 × 320 regions of a 1280 × 960 image into seedling, vegetative, flowering, or mature stages.
 3. **Healthy and unhealthy regions** — analyze overlapping image patches, display a color-coded field health map, report patch-level probabilities and summary metrics, and download the patch report as CSV.
 4. **Weeds / foreground mask** — display a binary foreground mask and overlay. The current model does not classify individual weed or object categories.
+5. **Dhan Saathi Advisory** — embedded agricultural RAG chatbot powered by Pinecone (`multilingual-e5-large`) and Groq LLMs, grounded in the 22 curated rice guides in `Knowledge_advisory/disease_guides/` and aware of your current drone analysis results.
+
+To populate the Pinecone vector store or run the standalone CLI bot:
+
+```bash
+python ingest_to_pinecone.py
+python rag_bot_cli.py
+```
 
 Run the app from the repository root:
 
@@ -57,6 +65,7 @@ The preparation scripts use dataset paths and output locations configured in the
 
 - [`growth.py`](./prog_utils/growth.py) — loads the PyTorch EfficientNet-B1 growth-stage model, classifies the twelve field tiles, and returns a labeled overlay and summary.
 - [`objects.py`](./prog_utils/objects.py) — loads the Keras U-Net foreground model, generates a binary mask and overlay, and provides a command-line utility for saving prediction images.
+- [`rag_bot.py`](./prog_utils/rag_bot.py) — shared Pinecone + Groq RAG engine with multi-turn history, language selection, and drone-analysis context integration used by both [`app.py`](./app.py) and [`rag_bot_cli.py`](./rag_bot_cli.py).
 - [`regions.py`](./prog_utils/regions.py) — loads the unified ResNet50-preprocessed field-health model, evaluates overlapping patches, and returns the health overlay, patch data, and field-level advisory.
 
 ### `training_notebooks/` — model training and data experiments

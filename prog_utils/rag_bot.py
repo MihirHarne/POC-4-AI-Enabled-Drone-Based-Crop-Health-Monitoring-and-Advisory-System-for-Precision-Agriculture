@@ -1,0 +1,542 @@
+"""
+Shared RAG engine for Dhan Saathi - Precision Rice Crop Advisory Bot.
+
+Centralizes Pinecone vector retrieval, Groq LLM inference, multi-turn chat
+history, drone field-analysis context integration, and language formatting
+so both the CLI (rag_bot_cli.py) and Streamlit UI (app.py) share one
+single source of truth.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import time
+from typing import Dict, Generator, Iterable, List, Optional, Tuple
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    if os.path.exists(".env"):
+        with open(".env", "r", encoding="utf-8") as _env_file:
+            for _line in _env_file:
+                _line = _line.strip()
+                if _line and not _line.startswith("#") and "=" in _line:
+                    _k, _v = _line.split("=", 1)
+                    os.environ.setdefault(_k.strip(), _v.strip().strip('"').strip("'"))
+
+
+DEFAULT_INDEX_NAME = os.getenv("PINECONE_INDEX_NAME", "dhan-saathi-rice-kb")
+DEFAULT_NAMESPACE = os.getenv("PINECONE_NAMESPACE", "__default__")
+EMBED_MODEL = "multilingual-e5-large"
+DEFAULT_GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
+AVAILABLE_GROQ_MODELS = [
+    "openai/gpt-oss-20b",
+    "qwen/qwen3.8-27b",
+    "openai/gpt-oss-120b",
+]
+DEFAULT_TOP_K = 3
+MAX_CONTEXT_CHARS = 4200
+MAX_HISTORY_ASSISTANT_CHARS = 500
+SUPPORTED_LANGUAGES = {
+    "en": "English",
+    "hi": "Hindi",
+    "mr": "Marathi",
+}
+
+SYSTEM_PROMPT = """You are "Dhan Saathi", an expert agricultural advisor and precision rice crop specialist.
+Your knowledge is strictly grounded in the curated knowledge base compiled from:
+- ICAR - National Rice Research Institute (NRRI) diagnostic guides for rice diseases
+- Directorate of Weed Research (DWR) weedy rice management monographs
+- IRRI, TNAU, Assam Rice Knowledge Bank, and Government of India crop growth-stage and yield advisory guides
+
+Instructions for your response:
+1. Deliver practical, clear, actionable advice tailored for a rice farmer or agronomist.
+2. Ground all chemical controls, product names (e.g., Tricyclazole, Propiconazole, Validamycin, Mancozeb), formulations, exact dosages (e.g., g/L, ml/L, or kg/ha), spray timings (e.g., boot leaf stage), and foliar spray water volumes (e.g., 200 L/acre for manual knapsack, 80 L/acre for power sprayers—only when foliar spraying is recommended, not for wiper devices) STRICTLY on the retrieved context below.
+3. For crop growth stages and yield queries, ground stage identification, nursery/transplanting schedules, seed rates, water depth, fertilizer/LCC timing, harvest maturity, grain drying moisture, and yield estimation formulas STRICTLY on the retrieved context. Note regional caveats (e.g., TNAU Tamil Nadu calendars vs. local state practices) and paddy vs. milled rice distinctions when present in the context. Do not alter formulas or invent percentages.
+4. If predisposing weather conditions (temperature, humidity, dew, rainfall) or cultural practices (seedling density, water level, straw burning, stale seedbed) are relevant to the query, explain them clearly.
+5. If Drone Field Analysis Context is provided, connect your guidance to the observed growth stage, field health percentages, or foreground/weed coverage. Note that RGB health maps flag stressed/unhealthy areas and do not diagnose a specific pathogen by themselves—advise field scouting for visual symptoms before spraying.
+6. If the retrieved context does not provide a safe or definitive answer, clearly say so and advise contacting the local Krishi Vigyan Kendra (KVK) or the national Kisan Call Centre (1800-180-1551). Never hallucinate or invent unauthorized chemicals, dosages, or agronomic figures.
+7. Keep your tone respectful, supportive, and professional. Use concise formatting (bullet points, bold text, compact tables) to make dosages, timings, and steps immediately readable without redundant prose.
+"""
+
+
+class RagConfigurationError(RuntimeError):
+    """Raised when required SDKs, API keys, or Pinecone index are unavailable."""
+
+
+class RagRateLimitError(RuntimeError):
+    """Raised when Groq rate limits are exhausted across primary and fallback models."""
+
+
+def resolve_api_keys(
+    pinecone_key: Optional[str] = None,
+    groq_key: Optional[str] = None,
+) -> Tuple[str, str]:
+    """Resolve Pinecone and Groq API keys from arguments or environment."""
+    resolved_pc = (pinecone_key or os.getenv("PINECONE_API_KEY") or "").strip()
+    resolved_groq = (groq_key or os.getenv("GROQ_API_KEY") or "").strip()
+    return resolved_pc, resolved_groq
+
+
+def detect_index_config(
+    pc,
+    index_name: str = DEFAULT_INDEX_NAME,
+    namespace: str = DEFAULT_NAMESPACE,
+) -> Dict:
+    """
+    Inspect the Pinecone index to determine whether it uses the Documents API
+    (schema-based index with integrated embedding) or the legacy Vectors API.
+    """
+    desc = pc.describe_index(index_name)
+    schema = getattr(desc, "schema", None)
+    if schema is not None:
+        fields = getattr(schema, "fields", {}) or {}
+        embed_field = "chunk_text"
+        schema_embed_model = EMBED_MODEL
+        for field_name, field_cfg in fields.items():
+            embed_cfg = getattr(field_cfg, "embed", None)
+            if embed_cfg is not None:
+                embed_field = field_name
+                schema_embed_model = getattr(embed_cfg, "model", None) or EMBED_MODEL
+                break
+        return {
+            "is_document_index": True,
+            "embed_field": embed_field,
+            "embed_model": schema_embed_model,
+            "namespace": namespace,
+            "index_name": index_name,
+        }
+
+    return {
+        "is_document_index": False,
+        "embed_field": "text",
+        "embed_model": EMBED_MODEL,
+        "namespace": "",
+        "index_name": index_name,
+    }
+
+
+def initialize_rag_clients(
+    pinecone_key: str,
+    groq_key: str,
+    index_name: str = DEFAULT_INDEX_NAME,
+):
+    """
+    Initialize and validate Pinecone index and Groq client.
+
+    Returns (pc_client, pinecone_index, groq_client, vector_count).
+    Raises RagConfigurationError with actionable instructions on failure.
+    """
+    try:
+        from pinecone import Pinecone
+    except ImportError as exc:
+        raise RagConfigurationError(
+            "The 'pinecone' package is not installed. Run: pip install pinecone"
+        ) from exc
+
+    try:
+        from groq import Groq
+    except ImportError as exc:
+        raise RagConfigurationError(
+            "The 'groq' package is not installed. Run: pip install groq"
+        ) from exc
+
+    if not pinecone_key:
+        raise RagConfigurationError("PINECONE_API_KEY is missing.")
+    if not groq_key:
+        raise RagConfigurationError("GROQ_API_KEY is missing.")
+
+    pc = Pinecone(api_key=pinecone_key)
+    existing_indexes = [idx["name"] for idx in pc.list_indexes()]
+    if index_name not in existing_indexes:
+        raise RagConfigurationError(
+            f"Pinecone index '{index_name}' was not found (available: {existing_indexes}). "
+            "Run 'python ingest_to_pinecone.py' or sync the knowledge base first."
+        )
+
+    index = pc.Index(index_name)
+    stats = index.describe_index_stats()
+    vector_count = int(stats.get("total_vector_count", 0))
+    groq_client = Groq(api_key=groq_key)
+    return pc, index, groq_client, vector_count
+
+
+def format_field_context(
+    growth_summary: Optional[Dict] = None,
+    health_summary: Optional[Dict] = None,
+    weeds_summary: Optional[Dict] = None,
+) -> str:
+    """Format available drone image analysis summaries into structured prompt context."""
+    parts = []
+    if growth_summary:
+        stage_counts = growth_summary.get("stage_counts", {})
+        counts_text = ", ".join(f"{k}: {v}" for k, v in stage_counts.items())
+        parts.append(
+            f"- Growth Stage Analysis: Majority stage is '{growth_summary.get('majority_stage', 'Unknown')}' "
+            f"across {growth_summary.get('region_count', 0)} regions ({counts_text})."
+        )
+
+    if health_summary:
+        parts.append(
+            f"- Field Health Analysis: Healthy {health_summary.get('healthy_pct', 0.0):.1f}%, "
+            f"At-Risk {health_summary.get('at_risk_pct', 0.0):.1f}%, "
+            f"Unhealthy {health_summary.get('unhealthy_pct', 0.0):.1f}% "
+            f"(Mean unhealthy score: {health_summary.get('severity_index', 0.0):.1f}% across "
+            f"{health_summary.get('total_patches', 0)} patches). "
+            f"System status: {health_summary.get('action_level', 'N/A')}"
+        )
+
+    if weeds_summary:
+        parts.append(
+            f"- Foreground / Weed Mask Analysis: Detected foreground coverage is "
+            f"{weeds_summary.get('foreground_pct', 0.0):.2f}% "
+            f"(binary foreground mask; does not classify weed species)."
+        )
+
+    return "\n".join(parts)
+
+
+def build_retrieval_query(
+    query: str,
+    growth_summary: Optional[Dict] = None,
+    health_summary: Optional[Dict] = None,
+    weeds_summary: Optional[Dict] = None,
+    chat_history: Optional[List[Dict[str, str]]] = None,
+) -> str:
+    """
+    Build an effective semantic search query for Pinecone.
+
+    Enriches short follow-up questions with recent user topic and enriches
+    field-referential questions with detected growth stage / health / weed terms.
+    """
+    cleaned = query.strip()
+    lowered = cleaned.lower()
+
+    hints: List[str] = []
+
+    # Carry forward recent user topic on short or referential follow-ups
+    follow_up_cues = ("it", "this", "that", "they", "dosage", "dose", "spray", "how much", "when")
+    if chat_history and (len(cleaned.split()) <= 6 or any(cue in lowered for cue in follow_up_cues)):
+        recent_user_turns = [m["content"] for m in chat_history if m.get("role") == "user"]
+        if recent_user_turns:
+            hints.append(recent_user_turns[-1])
+
+    # Add field analysis hints when user refers to their analyzed field/image
+    field_cues = ("my field", "my crop", "this field", "this image", "result", "analysis", "report", "stage", "what should i do")
+    if any(cue in lowered for cue in field_cues):
+        if growth_summary and growth_summary.get("majority_stage"):
+            hints.append(f"rice {growth_summary['majority_stage']} stage management")
+        if health_summary and health_summary.get("unhealthy_pct", 0) >= 15:
+            hints.append("rice disease symptoms management")
+        if weeds_summary and weeds_summary.get("foreground_pct", 0) >= 5:
+            hints.append("weedy rice weed control")
+
+    if not hints:
+        return cleaned
+    return f"{cleaned} | Context: {' ; '.join(hints)}"
+
+
+def retrieve_context(
+    pc,
+    index,
+    query: str,
+    top_k: int = DEFAULT_TOP_K,
+    embed_model: str = EMBED_MODEL,
+    index_config: Optional[Dict] = None,
+) -> Tuple[str, List[Dict]]:
+    """Search Pinecone (Documents API or legacy Vectors API) and return context + sources."""
+    context_blocks: List[str] = []
+    sources: List[Dict] = []
+
+    if index_config and index_config.get("is_document_index"):
+        from pinecone import EmbedQuery
+
+        embed_field = index_config.get("embed_field", "chunk_text")
+        namespace = index_config.get("namespace", DEFAULT_NAMESPACE)
+        search_response = index.documents.search(
+            namespace=namespace,
+            top_k=top_k,
+            score_by=[EmbedQuery(field=embed_field, query=query)],
+            include_fields=["title", embed_field, "category", "causal_agent", "section", "source"],
+        )
+        matches = getattr(search_response, "matches", []) or []
+        if not matches:
+            return "", []
+
+        for i, doc in enumerate(matches, 1):
+            score = float(getattr(doc, "score", 0.0) or 0.0)
+            title = doc.get("title", "Unknown")
+            section = doc.get("section", "General")
+            source = doc.get("source", "")
+            text = doc.get(embed_field, "") or doc.get("text", "")
+
+            context_blocks.append(
+                f"--- Context Block [{i}] (Relevance Score: {score:.3f}) ---\n{text}\n"
+            )
+            sources.append({
+                "title": title,
+                "section": section,
+                "source": source,
+                "score": score,
+                "text": text,
+            })
+
+        return "\n".join(context_blocks), sources
+
+    embed_response = pc.inference.embed(
+        model=embed_model,
+        inputs=[query],
+        parameters={"input_type": "query"},
+    )
+    query_vector = embed_response[0]["values"]
+
+    search_results = index.query(
+        vector=query_vector,
+        top_k=top_k,
+        include_metadata=True,
+    )
+
+    matches = search_results.get("matches", [])
+    if not matches:
+        return "", []
+
+    for i, match in enumerate(matches, 1):
+        score = float(match.get("score", 0.0))
+        meta = match.get("metadata", {})
+        title = meta.get("title", "Unknown")
+        section = meta.get("section", "General")
+        source = meta.get("source", "")
+        text = meta.get("text", "")
+
+        context_blocks.append(
+            f"--- Context Block [{i}] (Relevance Score: {score:.3f}) ---\n{text}\n"
+        )
+        sources.append({
+            "title": title,
+            "section": section,
+            "source": source,
+            "score": score,
+            "text": text,
+        })
+
+    return "\n".join(context_blocks), sources
+
+
+def build_llm_messages(
+    query: str,
+    context: str,
+    chat_history: Optional[List[Dict[str, str]]] = None,
+    field_context: str = "",
+    language: str = "en",
+    max_history_messages: int = 4,
+) -> List[Dict[str, str]]:
+    """Construct a token-conscious chat payload with system rules, recent turns, and retrieved context."""
+    lang_name = SUPPORTED_LANGUAGES.get(language, "English")
+    system_content = SYSTEM_PROMPT
+    if lang_name != "English":
+        system_content += (
+            f"\n8. Respond in {lang_name}. Keep chemical names, product formulations, "
+            "and measurement units (e.g., g/L, ml/L, kg/ha, L/acre) accurate and easy to read."
+        )
+
+    messages: List[Dict[str, str]] = [{"role": "system", "content": system_content}]
+
+    if chat_history:
+        for turn in chat_history[-max_history_messages:]:
+            role = turn.get("role")
+            content = turn.get("content")
+            if role in ("user", "assistant") and content:
+                if role == "assistant" and len(content) > MAX_HISTORY_ASSISTANT_CHARS:
+                    content = content[:MAX_HISTORY_ASSISTANT_CHARS].rstrip() + "..."
+                messages.append({"role": role, "content": content})
+
+    trimmed_context = context.strip()
+    if len(trimmed_context) > MAX_CONTEXT_CHARS:
+        trimmed_context = trimmed_context[:MAX_CONTEXT_CHARS].rsplit("\n", 1)[0] + "\n... [context trimmed]"
+
+    field_section = ""
+    if field_context.strip():
+        field_section = (
+            "Drone Field Analysis Context (Current Session):\n"
+            "--------------------------------------------------\n"
+            f"{field_context.strip()}\n"
+            "--------------------------------------------------\n\n"
+        )
+
+    user_message = (
+        f"{field_section}"
+        "Retrieved Knowledge Context:\n"
+        "==================================================\n"
+        f"{trimmed_context}\n"
+        "==================================================\n\n"
+        f"Farmer's Question: {query}\n\n"
+        "Please provide your grounded advisory response:"
+    )
+    messages.append({"role": "user", "content": user_message})
+    return messages
+
+
+def _extract_retry_seconds(error: Exception) -> Optional[float]:
+    """Parse Groq's 'Please try again in X.Xs' message when present."""
+    match = re.search(r"try again in\s+([0-9]+(?:\.[0-9]+)?)s", str(error), re.IGNORECASE)
+    if match:
+        return float(match.group(1))
+    return None
+
+
+def _is_rate_limit_error(error: Exception) -> bool:
+    msg = str(error).lower()
+    return "429" in msg or "rate_limit_exceeded" in msg or "rate limit" in msg
+
+
+def stream_rag_answer(
+    groq_client,
+    query: str,
+    context: str,
+    model: str = DEFAULT_GROQ_MODEL,
+    chat_history: Optional[List[Dict[str, str]]] = None,
+    field_context: str = "",
+    language: str = "en",
+    temperature: float = 0.2,
+    max_tokens: int = 1400,
+) -> Generator[str, None, None]:
+    """
+    Stream grounded advisory response tokens from Groq.
+
+    Automatically falls back across AVAILABLE_GROQ_MODELS (or waits briefly once)
+    if the active model hits a 429 TPM rate limit before streaming starts.
+    """
+    messages = build_llm_messages(
+        query=query,
+        context=context,
+        chat_history=chat_history,
+        field_context=field_context,
+        language=language,
+    )
+
+    candidate_models = [model] + [m for m in AVAILABLE_GROQ_MODELS if m != model]
+    response_stream = None
+    last_rate_limit_error: Optional[Exception] = None
+
+    for candidate in candidate_models:
+        try:
+            response_stream = groq_client.chat.completions.create(
+                model=candidate,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                stream=True,
+            )
+            break
+        except Exception as exc:
+            if _is_rate_limit_error(exc):
+                last_rate_limit_error = exc
+                continue
+            if "model_not_found" in str(exc) or "404" in str(exc):
+                continue
+            raise
+
+    if response_stream is None and last_rate_limit_error is not None:
+        wait_seconds = _extract_retry_seconds(last_rate_limit_error)
+        if wait_seconds is not None and wait_seconds <= 15.0:
+            time.sleep(min(wait_seconds + 0.5, 15.5))
+            try:
+                response_stream = groq_client.chat.completions.create(
+                    model=model,
+                    messages=messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    stream=True,
+                )
+            except Exception as retry_exc:
+                if _is_rate_limit_error(retry_exc):
+                    last_rate_limit_error = retry_exc
+                else:
+                    raise
+
+        if response_stream is None:
+            retry_hint = (
+                f" Please wait ~{wait_seconds:.0f} seconds and try again."
+                if wait_seconds is not None
+                else " Please wait a few seconds and try again."
+            )
+            raise RagRateLimitError(
+                f"Groq token-per-minute rate limit reached.{retry_hint}"
+            ) from last_rate_limit_error
+
+    if response_stream is None:
+        raise RagConfigurationError(f"No configured Groq model was reachable (tried: {candidate_models}).")
+
+    for chunk in response_stream:
+        delta = chunk.choices[0].delta.content if chunk.choices else None
+        if delta:
+            yield delta
+
+
+def generate_rag_answer(
+    groq_client,
+    query: str,
+    context: str,
+    model: str = DEFAULT_GROQ_MODEL,
+    chat_history: Optional[List[Dict[str, str]]] = None,
+    field_context: str = "",
+    language: str = "en",
+    temperature: float = 0.2,
+    max_tokens: int = 1400,
+) -> str:
+    """Collect a complete grounded advisory response from Groq."""
+    return "".join(
+        stream_rag_answer(
+            groq_client=groq_client,
+            query=query,
+            context=context,
+            model=model,
+            chat_history=chat_history,
+            field_context=field_context,
+            language=language,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+    )
+
+
+def build_suggested_questions(
+    growth_summary: Optional[Dict] = None,
+    health_summary: Optional[Dict] = None,
+    weeds_summary: Optional[Dict] = None,
+) -> List[str]:
+    """Generate context-aware quick-ask prompts based on current field analyses."""
+    suggestions: List[str] = []
+
+    if growth_summary and growth_summary.get("majority_stage"):
+        stage = growth_summary["majority_stage"]
+        suggestions.append(
+            f"My field's majority growth stage is {stage}. What water depth, nutrients, and diseases should I watch right now?"
+        )
+
+    if health_summary:
+        unhealthy = health_summary.get("unhealthy_pct", 0.0)
+        at_risk = health_summary.get("at_risk_pct", 0.0)
+        if unhealthy >= 15 or at_risk >= 25:
+            suggestions.append(
+                f"My field shows {unhealthy:.1f}% unhealthy and {at_risk:.1f}% at-risk patches. How should I scout for rice diseases and calibrate sprayer water volume?"
+            )
+
+    if weeds_summary and weeds_summary.get("foreground_pct", 0.0) >= 5.0:
+        suggestions.append(
+            "How can I distinguish and manage weedy rice in my paddy field using integrated weed management?"
+        )
+
+    defaults = [
+        "What fungicide and spray water volume should I use for Rice Blast and Brown Spot?",
+        "How do I estimate paddy yield before harvest and what grain moisture is safe for storage?",
+        "When should I apply nitrogen top-dressing using a Leaf Colour Chart?",
+        "What are the symptoms and vector control options for Rice Tungro disease?",
+    ]
+    for q in defaults:
+        if q not in suggestions:
+            suggestions.append(q)
+
+    return suggestions[:4]

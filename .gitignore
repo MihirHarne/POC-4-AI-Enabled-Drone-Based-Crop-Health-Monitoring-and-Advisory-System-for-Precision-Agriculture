@@ -13,3 +13,6 @@ Dhan Saathi Admin.html
 image.png
 test_plantuml_v2.txt
 .env
+rag/
+.venv/
+venv/
