@@ -172,17 +172,13 @@ def ingest_to_pinecone(
         print(f"[2/4] Found existing index '{index_name}'. Reusing it.")
 
     index = pc.Index(index_name)
-    desc = pc.describe_index(index_name)
-    schema = getattr(desc, "schema", None)
+    from prog_utils.rag_bot import detect_index_config
 
-    if schema is not None:
-        fields = getattr(schema, "fields", {}) or {}
-        embed_field = "chunk_text"
-        for field_name, field_cfg in fields.items():
-            if getattr(field_cfg, "embed", None) is not None:
-                embed_field = field_name
-                break
+    index_config = detect_index_config(pc, index_name=index_name, namespace=DEFAULT_NAMESPACE)
+    api_mode = index_config.get("api_mode", "vectors")
+    embed_field = index_config.get("embed_field", "chunk_text")
 
+    if api_mode == "documents":
         print(f"[3/4] Detected document-schema index (embed field: '{embed_field}'). Upserting {len(chunks)} documents...")
         batch_size = 16
         total_upserted = 0
@@ -231,6 +227,54 @@ def ingest_to_pinecone(
                 print(f"Source: {doc.get('source', '')}")
                 snippet = doc.get(embed_field, "")
                 print(f"Snippet:\n{snippet[:250]}...")
+
+        return total_upserted
+
+    if api_mode == "records":
+        print(f"[3/4] Detected integrated-inference Records index (embed field: '{embed_field}'). Upserting {len(chunks)} records...")
+        batch_size = 32
+        total_upserted = 0
+
+        for i in range(0, len(chunks), batch_size):
+            batch = chunks[i:i + batch_size]
+            records = [
+                {
+                    "_id": record["id"],
+                    "title": record["title"],
+                    embed_field: record["text"],
+                    "category": record["category"],
+                    "causal_agent": record["causal_agent"],
+                    "section": record["section"],
+                    "source": record["source"],
+                }
+                for record in batch
+            ]
+            index.upsert_records(namespace=DEFAULT_NAMESPACE, records=records)
+            total_upserted += len(records)
+            if progress_callback:
+                progress_callback(total_upserted, len(chunks))
+            print(f"      Upserted {total_upserted}/{len(chunks)} records...")
+
+        print(f"  ✓ Successfully upserted {total_upserted} records into Pinecone index '{index_name}' (namespace: '{DEFAULT_NAMESPACE}').")
+
+        if verify:
+            print("\n[4/4] Waiting briefly for indexing and running semantic search test...")
+            time.sleep(3)
+            sample_query = "What fungicide and water quantity should I spray for brown spot disease?"
+            results = index.search(
+                namespace=DEFAULT_NAMESPACE,
+                top_k=2,
+                inputs={"text": sample_query},
+                fields=["title", embed_field, "section", "source"],
+            )
+            hits = getattr(getattr(results, "result", None), "hits", []) or []
+            print("\n--- Top Retrieved Results from Records DB ---")
+            for hit in hits:
+                fields = getattr(hit, "fields", None) or {}
+                score = float(getattr(hit, "score", None) or getattr(hit, "_score", 0.0) or 0.0)
+                print(f"\n[Score: {score:.4f}] {fields.get('title', 'Unknown')} ({fields.get('section', 'General')})")
+                print(f"Source: {fields.get('source', '')}")
+                print(f"Snippet:\n{fields.get(embed_field, '')[:250]}...")
 
         return total_upserted
 

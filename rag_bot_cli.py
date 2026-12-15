@@ -52,7 +52,15 @@ def print_banner(index_name: str, model: str, language: str, vector_count: int, 
     """Prints the CLI start banner."""
     lang_label = SUPPORTED_LANGUAGES.get(language, "English")
     embed_label = (index_config or {}).get("embed_model", EMBED_MODEL)
-    api_mode = "Documents API" if (index_config or {}).get("is_document_index") else "Vectors API"
+    mode_labels = {
+        "documents": "Documents API",
+        "records": "Records API",
+        "vectors": "Vectors API",
+    }
+    mode_key = (index_config or {}).get("api_mode") or (
+        "documents" if (index_config or {}).get("is_document_index") else "vectors"
+    )
+    api_mode = mode_labels.get(mode_key, "Vectors API")
     print("\n" + "=" * 72)
     print("   🌾  DHAN SAATHI - PRECISION RICE ADVISORY RAG BOT (CLI)  🌾")
     print("=" * 72)

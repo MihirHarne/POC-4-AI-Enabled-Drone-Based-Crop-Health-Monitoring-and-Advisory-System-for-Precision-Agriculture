@@ -86,30 +86,53 @@ def detect_index_config(
     namespace: str = DEFAULT_NAMESPACE,
 ) -> Dict:
     """
-    Inspect the Pinecone index to determine whether it uses the Documents API
-    (schema-based index with integrated embedding) or the legacy Vectors API.
+    Inspect the Pinecone index schema to classify its data-plane API mode:
+    - "documents": Document-schema index (StringField with integrated embed / full_text_search)
+    - "records": Legacy integrated-inference index (SemanticTextField)
+    - "vectors": Standard pre-computed vector index (Vectors API)
     """
     desc = pc.describe_index(index_name)
     schema = getattr(desc, "schema", None)
-    if schema is not None:
-        fields = getattr(schema, "fields", {}) or {}
-        embed_field = "chunk_text"
-        schema_embed_model = EMBED_MODEL
-        for field_name, field_cfg in fields.items():
+    fields = getattr(schema, "fields", {}) or {}
+
+    for field_name, field_cfg in fields.items():
+        if type(field_cfg).__name__ == "StringField" or hasattr(field_cfg, "full_text_search"):
             embed_cfg = getattr(field_cfg, "embed", None)
             if embed_cfg is not None:
-                embed_field = field_name
-                schema_embed_model = getattr(embed_cfg, "model", None) or EMBED_MODEL
-                break
+                return {
+                    "api_mode": "documents",
+                    "is_document_index": True,
+                    "embed_field": field_name,
+                    "embed_model": getattr(embed_cfg, "model", None) or EMBED_MODEL,
+                    "namespace": namespace,
+                    "index_name": index_name,
+                }
+
+    for field_name, field_cfg in fields.items():
+        if type(field_cfg).__name__ == "SemanticTextField":
+            return {
+                "api_mode": "records",
+                "is_document_index": False,
+                "embed_field": field_name,
+                "embed_model": getattr(field_cfg, "model", None) or EMBED_MODEL,
+                "namespace": namespace,
+                "index_name": index_name,
+            }
+
+    legacy_embed = getattr(desc, "embed", None)
+    if legacy_embed is not None:
+        field_map = getattr(legacy_embed, "field_map", None) or {}
         return {
-            "is_document_index": True,
-            "embed_field": embed_field,
-            "embed_model": schema_embed_model,
+            "api_mode": "records",
+            "is_document_index": False,
+            "embed_field": field_map.get("text", "chunk_text"),
+            "embed_model": getattr(legacy_embed, "model", None) or EMBED_MODEL,
             "namespace": namespace,
             "index_name": index_name,
         }
 
     return {
+        "api_mode": "vectors",
         "is_document_index": False,
         "embed_field": "text",
         "embed_model": EMBED_MODEL,
@@ -238,53 +261,82 @@ def build_retrieval_query(
     return f"{cleaned} | Context: {' ; '.join(hints)}"
 
 
-def retrieve_context(
-    pc,
-    index,
-    query: str,
-    top_k: int = DEFAULT_TOP_K,
-    embed_model: str = EMBED_MODEL,
-    index_config: Optional[Dict] = None,
-) -> Tuple[str, List[Dict]]:
-    """Search Pinecone (Documents API or legacy Vectors API) and return context + sources."""
+def _format_retrieved_matches(items: List[Dict]) -> Tuple[str, List[Dict]]:
+    """Format normalized match dicts into LLM context text and source metadata."""
+    if not items:
+        return "", []
+
     context_blocks: List[str] = []
     sources: List[Dict] = []
+    for i, item in enumerate(items, 1):
+        score = float(item.get("score", 0.0) or 0.0)
+        title = item.get("title", "Unknown")
+        section = item.get("section", "General")
+        source = item.get("source", "")
+        text = item.get("text", "")
 
-    if index_config and index_config.get("is_document_index"):
-        from pinecone import EmbedQuery
-
-        embed_field = index_config.get("embed_field", "chunk_text")
-        namespace = index_config.get("namespace", DEFAULT_NAMESPACE)
-        search_response = index.documents.search(
-            namespace=namespace,
-            top_k=top_k,
-            score_by=[EmbedQuery(field=embed_field, query=query)],
-            include_fields=["title", embed_field, "category", "causal_agent", "section", "source"],
+        context_blocks.append(
+            f"--- Context Block [{i}] (Relevance Score: {score:.3f}) ---\n{text}\n"
         )
-        matches = getattr(search_response, "matches", []) or []
-        if not matches:
-            return "", []
+        sources.append({
+            "title": title,
+            "section": section,
+            "source": source,
+            "score": score,
+            "text": text,
+        })
+    return "\n".join(context_blocks), sources
 
-        for i, doc in enumerate(matches, 1):
-            score = float(getattr(doc, "score", 0.0) or 0.0)
-            title = doc.get("title", "Unknown")
-            section = doc.get("section", "General")
-            source = doc.get("source", "")
-            text = doc.get(embed_field, "") or doc.get("text", "")
 
-            context_blocks.append(
-                f"--- Context Block [{i}] (Relevance Score: {score:.3f}) ---\n{text}\n"
-            )
-            sources.append({
-                "title": title,
-                "section": section,
-                "source": source,
-                "score": score,
-                "text": text,
-            })
+def _retrieve_via_documents(index, query: str, top_k: int, embed_field: str, namespace: str) -> Tuple[str, List[Dict]]:
+    from pinecone import EmbedQuery
 
-        return "\n".join(context_blocks), sources
+    search_response = index.documents.search(
+        namespace=namespace,
+        top_k=top_k,
+        score_by=[EmbedQuery(field=embed_field, query=query)],
+        include_fields=["title", embed_field, "category", "causal_agent", "section", "source"],
+    )
+    matches = getattr(search_response, "matches", []) or []
+    items = [
+        {
+            "score": getattr(doc, "score", 0.0) or 0.0,
+            "title": doc.get("title", "Unknown"),
+            "section": doc.get("section", "General"),
+            "source": doc.get("source", ""),
+            "text": doc.get(embed_field, "") or doc.get("text", ""),
+        }
+        for doc in matches
+    ]
+    return _format_retrieved_matches(items)
 
+
+def _retrieve_via_records(index, query: str, top_k: int, embed_field: str, namespace: str) -> Tuple[str, List[Dict]]:
+    search_response = index.search(
+        namespace=namespace,
+        top_k=top_k,
+        inputs={"text": query},
+        fields=["title", embed_field, "category", "causal_agent", "section", "source"],
+    )
+    result = getattr(search_response, "result", None)
+    hits = getattr(result, "hits", []) if result is not None else []
+    items = []
+    for hit in hits:
+        fields = getattr(hit, "fields", None) or {}
+        score = getattr(hit, "score", None)
+        if score is None:
+            score = getattr(hit, "_score", 0.0)
+        items.append({
+            "score": score or 0.0,
+            "title": fields.get("title", "Unknown"),
+            "section": fields.get("section", "General"),
+            "source": fields.get("source", ""),
+            "text": fields.get(embed_field, "") or fields.get("text", ""),
+        })
+    return _format_retrieved_matches(items)
+
+
+def _retrieve_via_vectors(pc, index, query: str, top_k: int, embed_model: str) -> Tuple[str, List[Dict]]:
     embed_response = pc.inference.embed(
         model=embed_model,
         inputs=[query],
@@ -297,31 +349,50 @@ def retrieve_context(
         top_k=top_k,
         include_metadata=True,
     )
-
     matches = search_results.get("matches", [])
-    if not matches:
-        return "", []
+    items = [
+        {
+            "score": match.get("score", 0.0),
+            "title": match.get("metadata", {}).get("title", "Unknown"),
+            "section": match.get("metadata", {}).get("section", "General"),
+            "source": match.get("metadata", {}).get("source", ""),
+            "text": match.get("metadata", {}).get("text", ""),
+        }
+        for match in matches
+    ]
+    return _format_retrieved_matches(items)
 
-    for i, match in enumerate(matches, 1):
-        score = float(match.get("score", 0.0))
-        meta = match.get("metadata", {})
-        title = meta.get("title", "Unknown")
-        section = meta.get("section", "General")
-        source = meta.get("source", "")
-        text = meta.get("text", "")
 
-        context_blocks.append(
-            f"--- Context Block [{i}] (Relevance Score: {score:.3f}) ---\n{text}\n"
-        )
-        sources.append({
-            "title": title,
-            "section": section,
-            "source": source,
-            "score": score,
-            "text": text,
-        })
+def retrieve_context(
+    pc,
+    index,
+    query: str,
+    top_k: int = DEFAULT_TOP_K,
+    embed_model: str = EMBED_MODEL,
+    index_config: Optional[Dict] = None,
+) -> Tuple[str, List[Dict]]:
+    """Search Pinecone (Documents API, Records API, or Vectors API) and return context + sources."""
+    cfg = index_config or {}
+    api_mode = cfg.get("api_mode") or ("documents" if cfg.get("is_document_index") else "vectors")
+    embed_field = cfg.get("embed_field", "chunk_text")
+    namespace = cfg.get("namespace", DEFAULT_NAMESPACE) or DEFAULT_NAMESPACE
 
-    return "\n".join(context_blocks), sources
+    if api_mode == "documents":
+        try:
+            return _retrieve_via_documents(index, query, top_k, embed_field, namespace)
+        except Exception as exc:
+            if "not served by the documents api" not in str(exc).lower():
+                raise
+            # Refresh mode cleanly if cached config is stale or index was recreated
+            refreshed = detect_index_config(pc, index_name=cfg.get("index_name", DEFAULT_INDEX_NAME))
+            api_mode = refreshed.get("api_mode", "vectors")
+            embed_field = refreshed.get("embed_field", "chunk_text")
+            namespace = refreshed.get("namespace", DEFAULT_NAMESPACE) or DEFAULT_NAMESPACE
+
+    if api_mode == "records":
+        return _retrieve_via_records(index, query, top_k, embed_field, namespace)
+
+    return _retrieve_via_vectors(pc, index, query, top_k, embed_model)
 
 
 def build_llm_messages(
