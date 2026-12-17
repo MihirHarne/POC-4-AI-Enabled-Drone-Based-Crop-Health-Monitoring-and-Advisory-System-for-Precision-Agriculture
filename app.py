@@ -11,7 +11,9 @@ from prog_utils.rag_bot import (
 	AVAILABLE_GROQ_MODELS,
 	DEFAULT_GROQ_MODEL,
 	DEFAULT_INDEX_NAME,
+	DEFAULT_OLLAMA_MODEL,
 	DEFAULT_TOP_K,
+	RECOMMENDED_OLLAMA_MODELS,
 	SUPPORTED_LANGUAGES,
 	RagConfigurationError,
 	RagRateLimitError,
@@ -20,9 +22,11 @@ from prog_utils.rag_bot import (
 	detect_index_config,
 	format_field_context,
 	initialize_rag_clients,
+	list_ollama_models,
 	resolve_api_keys,
 	retrieve_context,
 	stream_rag_answer,
+	translate_query_to_english,
 )
 from prog_utils.regions import analyze_rgb_image, load_model
 
@@ -143,9 +147,9 @@ def get_secret_or_env_keys():
 
 
 @st.cache_resource
-def get_cached_rag_clients(pinecone_key, groq_key, index_name):
+def get_cached_rag_clients(pinecone_key, groq_key, index_name, require_groq):
 	pc, index, groq_client, vector_count = initialize_rag_clients(
-		pinecone_key, groq_key, index_name=index_name
+		pinecone_key, groq_key, index_name=index_name, require_groq=require_groq
 	)
 	index_config = detect_index_config(pc, index_name=index_name)
 	return pc, index, groq_client, vector_count, index_config
@@ -335,7 +339,15 @@ def render_advisory_page():
 	has_field_context = any([growth_summary, health_summary, weeds_summary])
 
 	pc_key, groq_key = get_secret_or_env_keys()
-	keys_ready = bool(pc_key and groq_key)
+	installed_ollama = list_ollama_models()
+	ollama_options = list(installed_ollama)
+	for rec_model in RECOMMENDED_OLLAMA_MODELS:
+		if rec_model not in ollama_options:
+			ollama_options.append(rec_model)
+	if DEFAULT_OLLAMA_MODEL not in ollama_options:
+		ollama_options.insert(0, DEFAULT_OLLAMA_MODEL)
+
+	keys_ready = bool(pc_key and (groq_key or installed_ollama))
 
 	model_options = list(AVAILABLE_GROQ_MODELS)
 	if DEFAULT_GROQ_MODEL not in model_options:
@@ -354,7 +366,7 @@ def render_advisory_page():
 				st.session_state.user_pinecone_key = entered_pc.strip()
 		with key_cols[1]:
 			entered_groq = st.text_input(
-				"Groq API Key",
+				"Groq API Key (Fallback / Cloud)",
 				value=st.session_state.get("user_groq_key", ""),
 				type="password",
 				placeholder="Loaded from .env / secrets" if groq_key else "Enter GROQ_API_KEY",
@@ -363,20 +375,41 @@ def render_advisory_page():
 				st.session_state.user_groq_key = entered_groq.strip()
 
 		pc_key, groq_key = get_secret_or_env_keys()
-		keys_ready = bool(pc_key and groq_key)
 
-		opt_cols = st.columns(3)
+		use_ollama_primary = st.toggle(
+			"Use local Ollama Qwen model as primary (Groq as automatic fallback)",
+			value=True,
+			help="Runs locally via Ollama first; falls back to Groq automatically if Ollama is unavailable, out of memory, or times out.",
+		)
+
+		opt_cols = st.columns(4)
 		with opt_cols[0]:
-			selected_model = st.selectbox("Groq LLM model", model_options, index=0)
+			default_ollama_idx = ollama_options.index(DEFAULT_OLLAMA_MODEL) if DEFAULT_OLLAMA_MODEL in ollama_options else 0
+			selected_ollama_model = st.selectbox(
+				"Primary Ollama model",
+				ollama_options,
+				index=default_ollama_idx,
+				disabled=not use_ollama_primary,
+			)
 		with opt_cols[1]:
+			selected_model = st.selectbox("Fallback / Cloud Groq model", model_options, index=0)
+		with opt_cols[2]:
 			selected_lang = st.selectbox(
 				"Response language",
 				list(SUPPORTED_LANGUAGES.keys()),
 				format_func=lambda code: SUPPORTED_LANGUAGES[code],
 				index=0,
 			)
-		with opt_cols[2]:
+		with opt_cols[3]:
 			top_k = st.slider("Retrieved context blocks", min_value=2, max_value=8, value=DEFAULT_TOP_K)
+
+		if use_ollama_primary:
+			if installed_ollama:
+				st.caption(f"Local Ollama detected ({len(installed_ollama)} installed: {', '.join(installed_ollama[:6])})")
+			else:
+				st.caption("Local Ollama server not detected on 127.0.0.1:11434 — requests will fall back to Groq.")
+
+		keys_ready = bool(pc_key and (groq_key or (use_ollama_primary and installed_ollama)))
 
 		index_name = st.text_input("Pinecone index name", value=DEFAULT_INDEX_NAME or DEFAULT_KB_INDEX)
 
@@ -419,17 +452,25 @@ def render_advisory_page():
 		st.caption("Tip: Run analyses in Steps 02–04 to attach live field diagnostics to your questions, or ask general rice agronomy questions directly.")
 
 	if not keys_ready:
-		st.warning("Provide both PINECONE_API_KEY and GROQ_API_KEY (via `.env`, Streamlit secrets, or the settings panel above) to start Dhan Saathi.")
+		st.warning("Provide PINECONE_API_KEY (and either a running local Ollama instance or GROQ_API_KEY) to start Dhan Saathi.")
 		return
 
 	try:
-		pc, index, groq_client, vector_count, index_config = get_cached_rag_clients(pc_key, groq_key, index_name)
+		pc, index, groq_client, vector_count, index_config = get_cached_rag_clients(
+			pc_key, groq_key, index_name, not use_ollama_primary
+		)
 	except RagConfigurationError as exc:
 		st.error(str(exc))
 		return
 	except Exception as exc:
 		st.error(f"Could not connect to Pinecone/Groq: {exc}")
 		return
+
+	if use_ollama_primary:
+		fallback_label = f"Groq ({selected_model})" if groq_key else "No Groq fallback key"
+		st.caption(f"⚡ Active RAG pipeline: **Primary:** Ollama (`{selected_ollama_model}`) → **Fallback:** {fallback_label} · **KB:** `{index_name}` ({vector_count} records)")
+	else:
+		st.caption(f"⚡ Active RAG pipeline: **Primary:** Groq (`{selected_model}`) · **KB:** `{index_name}` ({vector_count} records)")
 
 	if vector_count == 0:
 		st.warning(
@@ -453,6 +494,14 @@ def render_advisory_page():
 	for message in st.session_state.rag_messages:
 		with st.chat_message(message["role"]):
 			st.markdown(message["content"])
+			if message["role"] == "assistant" and message.get("model_info"):
+				info = message["model_info"]
+				badge = f"🤖 **Answered by:** `{info.get('provider', 'LLM')}` · `{info.get('model', '')}`"
+				if info.get("duration_s") is not None:
+					badge += f" ({info['duration_s']:.2f}s)"
+				if info.get("fallback_used") and info.get("fallback_reason"):
+					badge += f" — *Fallback triggered: {info['fallback_reason']}*"
+				st.caption(badge)
 			if message["role"] == "assistant" and message.get("sources"):
 				with st.expander("📚 Sources consulted"):
 					for src in message["sources"]:
@@ -461,7 +510,7 @@ def render_advisory_page():
 							f"(Score: `{src['score']:.3f}`) — `{src['source']}`"
 						)
 
-	user_prompt = st.chat_input("Ask Dhan Saathi about rice diseases, weeds, growth stages, or yield...")
+	user_prompt = st.chat_input("Ask Dhan Saathi in English, Hindi, or Marathi...")
 	pending_prompt = st.session_state.pop("pending_rag_prompt", None)
 	active_prompt = user_prompt or pending_prompt
 
@@ -476,9 +525,16 @@ def render_advisory_page():
 
 		with st.chat_message("assistant"):
 			try:
+				import time as _time
 				with st.spinner("Searching Dhan Saathi knowledge base..."):
-					retrieval_query = build_retrieval_query(
+					search_query = translate_query_to_english(
 						active_prompt,
+						ollama_model=selected_ollama_model if use_ollama_primary else None,
+						groq_client=groq_client,
+						groq_model=selected_model,
+					)
+					retrieval_query = build_retrieval_query(
+						search_query,
 						growth_summary=growth_summary if field_context_text else None,
 						health_summary=health_summary if field_context_text else None,
 						weeds_summary=weeds_summary if field_context_text else None,
@@ -500,6 +556,8 @@ def render_advisory_page():
 					st.warning(answer)
 					st.session_state.rag_messages.append({"role": "assistant", "content": answer, "sources": []})
 				else:
+					response_meta = {}
+					t_gen = _time.time()
 					answer = st.write_stream(
 						stream_rag_answer(
 							groq_client=groq_client,
@@ -509,8 +567,16 @@ def render_advisory_page():
 							chat_history=history_snapshot,
 							field_context=field_context_text,
 							language=selected_lang,
+							use_ollama_primary=use_ollama_primary,
+							ollama_model=selected_ollama_model,
+							response_meta=response_meta,
 						)
 					)
+					response_meta["duration_s"] = _time.time() - t_gen
+					badge = f"🤖 **Answered by:** `{response_meta.get('provider', 'LLM')}` · `{response_meta.get('model', '')}` ({response_meta['duration_s']:.2f}s)"
+					if response_meta.get("fallback_used") and response_meta.get("fallback_reason"):
+						badge += f" — *Fallback triggered: {response_meta['fallback_reason']}*"
+					st.caption(badge)
 					if sources:
 						with st.expander("📚 Sources consulted"):
 							for src in sources:
@@ -522,6 +588,7 @@ def render_advisory_page():
 						"role": "assistant",
 						"content": answer,
 						"sources": sources,
+						"model_info": response_meta,
 					})
 			except RagRateLimitError as exc:
 				st.warning(str(exc))

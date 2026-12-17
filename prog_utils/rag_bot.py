@@ -9,9 +9,12 @@ single source of truth.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
+import urllib.error
+import urllib.request
 from typing import Dict, Generator, Iterable, List, Optional, Tuple
 
 try:
@@ -30,6 +33,15 @@ except ImportError:
 DEFAULT_INDEX_NAME = os.getenv("PINECONE_INDEX_NAME", "dhan-saathi-rice-kb")
 DEFAULT_NAMESPACE = os.getenv("PINECONE_NAMESPACE", "__default__")
 EMBED_MODEL = "multilingual-e5-large"
+OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
+DEFAULT_OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3:1.7b")
+RECOMMENDED_OLLAMA_MODELS = [
+    "qwen3:0.6b",
+    "qwen3:1.7b",
+    "qwen3:4b",
+]
+OLLAMA_NUM_CTX = int(os.getenv("OLLAMA_NUM_CTX", "4096"))
+OLLAMA_TIMEOUT_SECONDS = float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "45"))
 DEFAULT_GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
 AVAILABLE_GROQ_MODELS = [
     "openai/gpt-oss-20b",
@@ -142,15 +154,28 @@ def detect_index_config(
     }
 
 
+def list_ollama_models(base_url: str = OLLAMA_BASE_URL, timeout: float = 2.5) -> List[str]:
+    """Return locally installed Ollama model tags, or [] if Ollama is unreachable."""
+    url = f"{base_url.rstrip('/')}/api/tags"
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return [m.get("name", "") for m in data.get("models", []) if m.get("name")]
+    except Exception:
+        return []
+
+
 def initialize_rag_clients(
     pinecone_key: str,
-    groq_key: str,
+    groq_key: Optional[str] = None,
     index_name: str = DEFAULT_INDEX_NAME,
+    require_groq: bool = False,
 ):
     """
-    Initialize and validate Pinecone index and Groq client.
+    Initialize and validate Pinecone index and (optionally) Groq client.
 
-    Returns (pc_client, pinecone_index, groq_client, vector_count).
+    Returns (pc_client, pinecone_index, groq_client_or_none, vector_count).
     Raises RagConfigurationError with actionable instructions on failure.
     """
     try:
@@ -160,16 +185,19 @@ def initialize_rag_clients(
             "The 'pinecone' package is not installed. Run: pip install pinecone"
         ) from exc
 
-    try:
-        from groq import Groq
-    except ImportError as exc:
-        raise RagConfigurationError(
-            "The 'groq' package is not installed. Run: pip install groq"
-        ) from exc
-
     if not pinecone_key:
         raise RagConfigurationError("PINECONE_API_KEY is missing.")
-    if not groq_key:
+
+    groq_client = None
+    if groq_key:
+        try:
+            from groq import Groq
+        except ImportError as exc:
+            raise RagConfigurationError(
+                "The 'groq' package is not installed. Run: pip install groq"
+            ) from exc
+        groq_client = Groq(api_key=groq_key)
+    elif require_groq:
         raise RagConfigurationError("GROQ_API_KEY is missing.")
 
     pc = Pinecone(api_key=pinecone_key)
@@ -183,7 +211,6 @@ def initialize_rag_clients(
     index = pc.Index(index_name)
     stats = index.describe_index_stats()
     vector_count = int(stats.get("total_vector_count", 0))
-    groq_client = Groq(api_key=groq_key)
     return pc, index, groq_client, vector_count
 
 
@@ -409,7 +436,7 @@ def build_llm_messages(
     system_content = SYSTEM_PROMPT
     if lang_name != "English":
         system_content += (
-            f"\n8. Respond in {lang_name}. Keep chemical names, product formulations, "
+            f"\n9. Respond completely in natural {lang_name} (Devanagari script). Keep chemical names, product formulations, "
             "and measurement units (e.g., g/L, ml/L, kg/ha, L/acre) accurate and easy to read."
         )
 
@@ -463,6 +490,167 @@ def _is_rate_limit_error(error: Exception) -> bool:
     return "429" in msg or "rate_limit_exceeded" in msg or "rate limit" in msg
 
 
+def _strip_think_tags(text: str) -> str:
+    """Remove stray <think>...</think> blocks if an Ollama model emits them."""
+    return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+
+
+def translate_query_to_english(
+    query: str,
+    ollama_model: Optional[str] = DEFAULT_OLLAMA_MODEL,
+    groq_client=None,
+    groq_model: str = "qwen/qwen3.8-27b",
+    ollama_base_url: str = OLLAMA_BASE_URL,
+) -> str:
+    """
+    If query contains Devanagari text (Hindi/Marathi), translate it to concise
+    English keywords/question for better dense retrieval against English KB chunks.
+    Falls back cleanly to original query on any error.
+    """
+    if not re.search(r"[\u0900-\u097f]", query):
+        return query
+
+    prompt_msgs = [
+        {
+            "role": "system",
+            "content": (
+                "Translate the farmer's Hindi or Marathi paddy-rice question into clear English "
+                "for search. Output ONLY the English translation, nothing else."
+            ),
+        },
+        {"role": "user", "content": query},
+    ]
+
+    # Prefer fast non-thinking Ollama models (avoid slow Thinking-2507 / huge models for query translation)
+    if ollama_model and "4b" not in ollama_model.lower() and "7b" not in ollama_model.lower():
+        try:
+            payload = {
+                "model": ollama_model,
+                "messages": prompt_msgs,
+                "stream": False,
+                "options": {"temperature": 0.0, "num_ctx": 1024, "num_predict": 120},
+            }
+            if "qwen3" in ollama_model.lower():
+                payload["think"] = False
+            req = urllib.request.Request(
+                f"{ollama_base_url.rstrip('/')}/api/chat",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            translated = _strip_think_tags(data.get("message", {}).get("content", ""))
+            if translated:
+                return translated
+        except Exception:
+            pass
+
+    if groq_client is not None:
+        for candidate in ("qwen/qwen3.8-27b", groq_model):
+            try:
+                resp = groq_client.chat.completions.create(
+                    model=candidate,
+                    messages=prompt_msgs,
+                    temperature=0.0,
+                    max_tokens=200,
+                )
+                translated = (resp.choices[0].message.content or "").strip()
+                if translated:
+                    return translated
+            except Exception:
+                continue
+
+    return query
+
+
+def _open_ollama_stream(
+    messages: List[Dict[str, str]],
+    ollama_model: str,
+    temperature: float,
+    max_tokens: int,
+    base_url: str = OLLAMA_BASE_URL,
+    num_ctx: int = OLLAMA_NUM_CTX,
+    timeout: float = OLLAMA_TIMEOUT_SECONDS,
+) -> Generator[str, None, None]:
+    """
+    Open a streaming Ollama /api/chat call and verify the first token arrives
+    before returning a token generator so failures trigger clean Groq fallback.
+    """
+    payload: Dict = {
+        "model": ollama_model,
+        "messages": messages,
+        "stream": True,
+        "options": {
+            "temperature": temperature,
+            "num_ctx": num_ctx,
+            "num_predict": max_tokens,
+            "repeat_penalty": 1.15,
+            "repeat_last_n": 64,
+        },
+    }
+    if "qwen3" in ollama_model.lower():
+        payload["think"] = False
+
+    req = urllib.request.Request(
+        f"{base_url.rstrip('/')}/api/chat",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+
+    deadline = time.time() + timeout
+    try:
+        resp = urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="ignore")
+        raise RuntimeError(f"Ollama HTTP {exc.code}: {body or exc.reason}") from exc
+
+    def _iter_tokens() -> Generator[str, None, None]:
+        in_think = False
+        try:
+            for raw_line in resp:
+                if time.time() > deadline:
+                    break
+                line = raw_line.decode("utf-8", errors="ignore").strip()
+                if not line:
+                    continue
+                chunk = json.loads(line)
+                if chunk.get("error"):
+                    raise RuntimeError(f"Ollama error: {chunk['error']}")
+                token = chunk.get("message", {}).get("content", "")
+                if token:
+                    if "<think>" in token:
+                        in_think = True
+                        token = token.split("<think>", 1)[0]
+                    if in_think:
+                        if "</think>" in token:
+                            in_think = False
+                            token = token.split("</think>", 1)[1]
+                        else:
+                            token = ""
+                    if token:
+                        yield token
+                if chunk.get("done"):
+                    break
+        finally:
+            resp.close()
+
+    gen = _iter_tokens()
+    first_token = ""
+    for tok in gen:
+        if tok:
+            first_token = tok
+            break
+
+    if not first_token:
+        raise RuntimeError(f"Ollama model '{ollama_model}' returned an empty response.")
+
+    def _chained() -> Generator[str, None, None]:
+        yield first_token
+        yield from gen
+
+    return _chained()
+
+
 def stream_rag_answer(
     groq_client,
     query: str,
@@ -473,12 +661,23 @@ def stream_rag_answer(
     language: str = "en",
     temperature: float = 0.2,
     max_tokens: int = 1000,
+    use_ollama_primary: bool = True,
+    ollama_model: str = DEFAULT_OLLAMA_MODEL,
+    ollama_base_url: str = OLLAMA_BASE_URL,
+    ollama_num_ctx: int = OLLAMA_NUM_CTX,
+    ollama_timeout: float = OLLAMA_TIMEOUT_SECONDS,
+    response_meta: Optional[Dict] = None,
 ) -> Generator[str, None, None]:
     """
-    Stream grounded advisory response tokens from Groq.
+    Stream grounded advisory response tokens.
 
-    Automatically falls back across AVAILABLE_GROQ_MODELS (or waits briefly once)
-    if the active model hits a 429 TPM rate limit before streaming starts.
+    Provider order:
+    1. Local Ollama model (default when use_ollama_primary=True)
+    2. Groq cloud fallback across `model` + AVAILABLE_GROQ_MODELS on any Ollama failure
+       or Groq 429 TPM rate limit.
+
+    Populates `response_meta` (when provided) with `provider`, `model`,
+    `fallback_used`, and `fallback_reason` so UI/CLI can show which model answered.
     """
     messages = build_llm_messages(
         query=query,
@@ -488,8 +687,41 @@ def stream_rag_answer(
         language=language,
     )
 
+    fallback_reason = ""
+    if use_ollama_primary and ollama_model:
+        try:
+            ollama_stream = _open_ollama_stream(
+                messages=messages,
+                ollama_model=ollama_model,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                base_url=ollama_base_url,
+                num_ctx=ollama_num_ctx,
+                timeout=ollama_timeout,
+            )
+            if response_meta is not None:
+                response_meta.update({
+                    "provider": "Ollama (Local)",
+                    "model": ollama_model,
+                    "fallback_used": False,
+                    "fallback_reason": "",
+                })
+            for tok in ollama_stream:
+                yield tok
+            return
+        except Exception as exc:
+            fallback_reason = f"Ollama '{ollama_model}' failed ({exc})"
+            if groq_client is None:
+                raise RagConfigurationError(
+                    f"{fallback_reason} and no GROQ_API_KEY is configured for fallback."
+                ) from exc
+
+    if groq_client is None:
+        raise RagConfigurationError("GROQ_API_KEY is missing and Ollama primary is disabled.")
+
     candidate_models = [model] + [m for m in AVAILABLE_GROQ_MODELS if m != model]
     response_stream = None
+    active_groq_model = model
     last_rate_limit_error: Optional[Exception] = None
 
     for candidate in candidate_models:
@@ -501,6 +733,7 @@ def stream_rag_answer(
                 max_tokens=max_tokens,
                 stream=True,
             )
+            active_groq_model = candidate
             break
         except Exception as exc:
             if _is_rate_limit_error(exc):
@@ -522,6 +755,7 @@ def stream_rag_answer(
                     max_tokens=max_tokens,
                     stream=True,
                 )
+                active_groq_model = model
             except Exception as retry_exc:
                 if _is_rate_limit_error(retry_exc):
                     last_rate_limit_error = retry_exc
@@ -541,6 +775,18 @@ def stream_rag_answer(
     if response_stream is None:
         raise RagConfigurationError(f"No configured Groq model was reachable (tried: {candidate_models}).")
 
+    groq_fallback = bool(fallback_reason) or (active_groq_model != model)
+    if active_groq_model != model and not fallback_reason:
+        fallback_reason = f"Primary Groq model '{model}' hit rate limit"
+
+    if response_meta is not None:
+        response_meta.update({
+            "provider": "Groq (Fallback)" if groq_fallback else "Groq (Cloud)",
+            "model": active_groq_model,
+            "fallback_used": groq_fallback,
+            "fallback_reason": fallback_reason,
+        })
+
     for chunk in response_stream:
         delta = chunk.choices[0].delta.content if chunk.choices else None
         if delta:
@@ -556,9 +802,15 @@ def generate_rag_answer(
     field_context: str = "",
     language: str = "en",
     temperature: float = 0.2,
-    max_tokens: int = 1400,
+    max_tokens: int = 1000,
+    use_ollama_primary: bool = True,
+    ollama_model: str = DEFAULT_OLLAMA_MODEL,
+    ollama_base_url: str = OLLAMA_BASE_URL,
+    ollama_num_ctx: int = OLLAMA_NUM_CTX,
+    ollama_timeout: float = OLLAMA_TIMEOUT_SECONDS,
+    response_meta: Optional[Dict] = None,
 ) -> str:
-    """Collect a complete grounded advisory response from Groq."""
+    """Collect a complete grounded advisory response (Ollama primary with Groq fallback)."""
     return "".join(
         stream_rag_answer(
             groq_client=groq_client,
@@ -570,6 +822,12 @@ def generate_rag_answer(
             language=language,
             temperature=temperature,
             max_tokens=max_tokens,
+            use_ollama_primary=use_ollama_primary,
+            ollama_model=ollama_model,
+            ollama_base_url=ollama_base_url,
+            ollama_num_ctx=ollama_num_ctx,
+            ollama_timeout=ollama_timeout,
+            response_meta=response_meta,
         )
     )
 
