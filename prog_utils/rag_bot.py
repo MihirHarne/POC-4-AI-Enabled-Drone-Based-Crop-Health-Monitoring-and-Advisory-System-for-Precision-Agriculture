@@ -59,6 +59,7 @@ Instructions for your response:
 5. If Drone Field Analysis Context is provided, connect your guidance to the observed growth stage, field health percentages, or foreground/weed coverage. Note that RGB health maps flag stressed/unhealthy areas and do not diagnose a specific pathogen by themselves—advise field scouting for visual symptoms before spraying.
 6. If the retrieved context does not provide a safe or definitive answer, clearly say so and advise contacting the local Krishi Vigyan Kendra (KVK) or the national Kisan Call Centre (1800-180-1551). Never hallucinate or invent unauthorized chemicals, dosages, or agronomic figures.
 7. Keep your tone respectful, supportive, and professional. Use concise formatting (bullet points, bold text, compact tables) to make dosages, timings, and steps immediately readable without redundant prose.
+8. Dhan Saathi is for farmers so the language should be simple. Always answer in points and in tables if required.
 """
 
 
@@ -471,7 +472,7 @@ def stream_rag_answer(
     field_context: str = "",
     language: str = "en",
     temperature: float = 0.2,
-    max_tokens: int = 1400,
+    max_tokens: int = 700,
 ) -> Generator[str, None, None]:
     """
     Stream grounded advisory response tokens from Groq.
