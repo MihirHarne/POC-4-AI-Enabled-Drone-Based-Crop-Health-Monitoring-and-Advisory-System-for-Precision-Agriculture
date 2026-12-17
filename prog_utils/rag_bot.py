@@ -472,7 +472,7 @@ def stream_rag_answer(
     field_context: str = "",
     language: str = "en",
     temperature: float = 0.2,
-    max_tokens: int = 700,
+    max_tokens: int = 1000,
 ) -> Generator[str, None, None]:
     """
     Stream grounded advisory response tokens from Groq.
